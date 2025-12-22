@@ -8,15 +8,10 @@ from reolink_aio.api import Host
 from reolink_aio.enums import VodRequestType
 from reolink_aio.exceptions import ApiError
 
-def parse_file_size(metadata):
-    """
-    Safely extracts file size in bytes from metadata.
-    Returns 0 if missing or invalid.
-    """
-    try:
-        return int(metadata.get('size', 0))
-    except (ValueError, TypeError):
-        return 0
+# Workaround for "Fix VOD_file.size returning string when types say it's int",
+# see https://github.com/starkillerOG/reolink_aio/pull/149
+def vod_size_to_int(x: str) -> int:
+    return int(x)
 
 def parse_datetime(dt_str):
     """
@@ -127,38 +122,92 @@ async def main():
 
         all_vod_files = []
 
-        # Search Loop
-        for stream in args.stream:
-            print(f"Searching Channel {args.channel} ({stream} stream)...")
+        # ---------------------------------------------------------------------
+        # Strategy:
+        # 1. Use status_only=True to identify which days actually have content.
+        # 2. Iterate through those days and fetch file lists day-by-day.
+        # This avoids the "Response Code -16" (Send Failed) error on large ranges.
+        # ---------------------------------------------------------------------
 
-            # Retry loop for the Search command which can be unstable on some firmware
+        for stream in args.stream:
+            print(f"Scanning {stream} stream for recording days ({start_time} -> {end_time})...")
+
+            active_days = set()
+
+            # Step 1: Get Calendar Status
             for attempt in range(1, args.retries + 1):
                 try:
-                    _, vod_files = await host.request_vod_files(
+                    statuses, _ = await host.request_vod_files(
                         channel=args.channel,
                         start=start_time,
                         end=end_time,
                         stream=stream,
+                        status_only=True,
                     )
 
-                    if vod_files:
-                        print(f"  -> Found {len(vod_files)} files in {stream} stream.")
-                        # Tag file object with stream name for later folder creation
-                        for f in vod_files:
-                            f.stream_name = stream
-                        all_vod_files.extend(vod_files)
-                    else:
-                        print(f"  -> No files in {stream} stream.")
+                    if statuses:
+                        # VOD_search_status is iterable and yields datetime.date objects
+                        for status_obj in statuses:
+                            for day_date in status_obj:
+                                active_days.add(day_date)
+                    break
 
-                    break # Success, exit retry loop
-
-                except ApiError as e:
-                    print(f"  [Attempt {attempt}/{args.retries}] Search failed: {e}")
+                except Exception as e:
+                    print(f"  [Attempt {attempt}/{args.retries}] Status scan failed: {e}")
                     if attempt < args.retries:
                         await asyncio.sleep(args.retry_delay)
-                except Exception as e:
-                    print(f"  [!] Unexpected error searching {stream}: {e}")
-                    break
+                    else:
+                        raise e  # Re-raise unrecoverable error
+
+            if not active_days:
+                print(f"  -> No recordings found in {stream} stream.")
+                continue
+
+            sorted_days = sorted(list(active_days), reverse=True)
+            print(f"  -> Found {len(sorted_days)} days with content.")
+
+            # Step 2: Fetch Files Day-by-Day
+            for day_date in sorted_days:
+                # Convert date to datetime range (00:00:00 to 23:59:59)
+                day_start = datetime.combine(day_date, datetime.min.time())
+                day_end = datetime.combine(day_date, datetime.max.time()).replace(microsecond=0)
+
+                # Clip the day range to the global requested range
+                req_start = max(day_start, start_time)
+                req_end = min(day_end, end_time)
+
+                # Skip if the intersection is invalid
+                if req_start > req_end:
+                    continue
+
+                print(f"  Retrieving files for range: {req_start} -> {req_end} ({stream})")
+
+                for attempt in range(1, args.retries + 1):
+                    try:
+                        _, files = await host.request_vod_files(
+                            channel=args.channel,
+                            start=req_start,
+                            end=req_end,
+                            stream=stream,
+                        )
+
+                        if files:
+                            print(f"    -> Found {len(files)} files.")
+                            # Tag file object with stream name for later folder creation
+                            for f in files:
+                                f.stream_name = stream
+                            all_vod_files.extend(files)
+                        else:
+                            print(f"    -> No files returned.")
+
+                        break # Success for this day
+
+                    except Exception as e:
+                        print(f"    [Attempt {attempt}/{args.retries}] Failed to list files: {e}")
+                        if attempt < args.retries:
+                            await asyncio.sleep(args.retry_delay)
+                        else:
+                            raise e  # Re-raise unrecoverable error
 
         if not all_vod_files:
             print("\nNo files found in any stream.")
@@ -180,12 +229,12 @@ async def main():
 
         print(f"\nAnalyzing {total_files_in_scope} files...")
 
-        for file_obj in all_vod_files:
-            remote_filename = file_obj.file_name
+        for vod_file in all_vod_files:
+            remote_filename = vod_file.file_name
             clean_filename = remote_filename.lstrip('/')
 
             # Subdir structure: out_dir/{stream}/{remote_path}
-            stream_dir = base_dir / file_obj.stream_name
+            stream_dir = base_dir / vod_file.stream_name
             media_path = stream_dir / clean_filename
             json_path = media_path.with_suffix('.json')
 
@@ -196,7 +245,7 @@ async def main():
             if video_done and json_done:
                 skipped_count += 1
             else:
-                files_to_download.append(file_obj)
+                files_to_download.append(vod_file)
 
         if not files_to_download:
             print("All requested files/metadata already exist. Sync complete.")
@@ -207,18 +256,17 @@ async def main():
         has_invalid_size = False
 
         if args.videos:
-            for f in files_to_download:
-                remote_filename = f.file_name
+            for vod_file in files_to_download:
+                remote_filename = vod_file.file_name
                 clean_filename = remote_filename.lstrip('/')
-                stream_dir = base_dir / f.stream_name
+                stream_dir = base_dir / vod_file.stream_name
                 media_path = stream_dir / clean_filename
 
                 # Only count size if we actually plan to download the video
                 if not media_path.exists():
-                    s = parse_file_size(f.data)
-                    if s <= 0:
+                    if vod_size_to_int(vod_file.size) <= 0:
                         has_invalid_size = True
-                    total_bytes_to_download += s
+                    total_bytes_to_download += vod_size_to_int(vod_file.size)
 
         bytes_downloaded_so_far = 0
 
@@ -226,13 +274,12 @@ async def main():
         print(f"Queueing {len(files_to_download)} entries for processing.\n")
 
         async with aiohttp.ClientSession() as session:
-            for idx, file_obj in enumerate(files_to_download):
-                remote_filename = file_obj.file_name
-                metadata = file_obj.data
-                file_size = parse_file_size(metadata)
+            for idx, vod_file in enumerate(files_to_download):
+                remote_filename = vod_file.file_name
+                file_size = vod_size_to_int(vod_file.size)
 
                 clean_filename = remote_filename.lstrip('/')
-                stream_dir = base_dir / file_obj.stream_name
+                stream_dir = base_dir / vod_file.stream_name
                 media_path = stream_dir / clean_filename
                 json_path = media_path.with_suffix('.json')
 
@@ -249,7 +296,7 @@ async def main():
 
                 current_file_number = skipped_count + idx + 1
 
-                print(f"{percent_str} done; processing {current_file_number} of {total_files_in_scope}: {file_obj.stream_name}/{clean_filename}")
+                print(f"{percent_str} done; processing {current_file_number} of {total_files_in_scope}: {vod_file.stream_name}/{clean_filename}")
 
                 # Ensure directory exists
                 if not media_path.parent.exists():
@@ -258,8 +305,12 @@ async def main():
                 # 1. Save Metadata
                 if args.metadata and not json_path.exists():
                     try:
+                        j = {
+                            "data": vod_file.data,
+                            "triggers": vod_file.triggers, # parsed by reolink_aio
+                        }
                         json_path.write_text(
-                            json.dumps(metadata, indent=4, default=str),
+                            json.dumps(j, indent=4, default=str),
                             encoding='utf-8',
                         )
                     except Exception as e:
