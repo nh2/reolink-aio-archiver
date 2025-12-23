@@ -70,6 +70,7 @@ async def main():
     parser.add_argument("--username", default="admin", help="Camera username")
     parser.add_argument("--password", required=True, help="Camera password")
     parser.add_argument("--port", type=int, default=None, help="Camera HTTP/HTTPS port")
+    parser.add_argument("--use-https", action="store_true", help="Enforce use of HTTPs. Without this, the reolink-aio library will try to auto-discover some ports, thus not working if e.g. only the specific ports 443 for the main interface and port 9000 for the baichuan API are port-forwarded")
     parser.add_argument("--channel", type=int, default=0, help="Channel (0 for standalone, 1+ for NVR)")
 
     # Time window args (Mutually exclusive)
@@ -100,7 +101,7 @@ async def main():
     base_dir.mkdir(parents=True, exist_ok=True)
 
     # Initialize Host (allow library to auto-negotiate protocol, but set generous timeout)
-    host = Host(args.ip, args.username, args.password, port=args.port, timeout=60)
+    host = Host(args.ip, args.username, args.password, port=args.port, use_https=args.use_https, timeout=60)
 
     try:
         print(f"Connecting to {args.ip}...")
