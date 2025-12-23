@@ -69,6 +69,7 @@ async def main():
     parser.add_argument("--ip", required=True, help="Camera IP address")
     parser.add_argument("--username", default="admin", help="Camera username")
     parser.add_argument("--password", required=True, help="Camera password")
+    parser.add_argument("--port", type=int, default=None, help="Camera HTTP/HTTPS port")
     parser.add_argument("--channel", type=int, default=0, help="Channel (0 for standalone, 1+ for NVR)")
 
     # Time window args (Mutually exclusive)
@@ -99,7 +100,7 @@ async def main():
     base_dir.mkdir(parents=True, exist_ok=True)
 
     # Initialize Host (allow library to auto-negotiate protocol, but set generous timeout)
-    host = Host(args.ip, args.username, args.password, timeout=60)
+    host = Host(args.ip, args.username, args.password, port=args.port, timeout=60)
 
     try:
         print(f"Connecting to {args.ip}...")
