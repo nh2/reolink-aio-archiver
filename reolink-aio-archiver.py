@@ -265,10 +265,12 @@ async def main():
                 media_path = stream_dir / clean_filename
 
                 # Only count size if we actually plan to download the video
+                size = vod_size_to_int(vod_file.size)
                 if not media_path.exists():
-                    if vod_size_to_int(vod_file.size) <= 0:
+                    if size <= 0:
                         has_invalid_size = True
-                    total_bytes_to_download += vod_size_to_int(vod_file.size)
+                        print(f"Encountered entry without with invalid size {size}, will skip Bytes progress reporting")
+                    total_bytes_to_download += size
 
         bytes_downloaded_so_far = 0
 
