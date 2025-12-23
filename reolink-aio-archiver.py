@@ -2,8 +2,10 @@ import asyncio
 import json
 import argparse
 import aiohttp
+import sqlite3
+import calendar
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 from reolink_aio.api import Host
 from reolink_aio.enums import VodRequestType
 from reolink_aio.exceptions import ApiError
@@ -21,6 +23,89 @@ def parse_datetime(dt_str):
         return datetime.fromisoformat(dt_str)
     except ValueError:
         raise argparse.ArgumentTypeError(f"Invalid date format: {dt_str}. Use ISO format (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS).")
+
+class CachedVodFile:
+    def __init__(self, data_dict):
+        self.file_name = data_dict['file_name']
+        self.size = data_dict['size']
+        self.start_time = datetime.fromisoformat(data_dict['start_time'])
+        self.data = data_dict['data']
+        self.triggers = data_dict['triggers']
+        # stream_name is assigned during processing
+        self.stream_name = None
+
+def init_cache_db(db_path):
+    conn = sqlite3.connect(db_path)
+    c = conn.cursor()
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS month_status (
+            host_uid TEXT,
+            stream TEXT,
+            month_key TEXT, -- YYYY-MM
+            active_days_json TEXT,
+            updated_at TEXT, -- ISO 8601
+            PRIMARY KEY (host_uid, stream, month_key)
+        )
+    ''')
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS day_files (
+            host_uid TEXT,
+            stream TEXT,
+            day_key TEXT, -- YYYY-MM-DD
+            files_json TEXT,
+            updated_at TEXT, -- ISO 8601
+            PRIMARY KEY (host_uid, stream, day_key)
+        )
+    ''')
+    conn.commit()
+    return conn
+
+def get_cached_month_status(conn, host_uid, stream, month_key):
+    c = conn.cursor()
+    c.execute('SELECT active_days_json FROM month_status WHERE host_uid=? AND stream=? AND month_key=?',
+              (host_uid, stream, month_key))
+    row = c.fetchone()
+    if row:
+        return json.loads(row[0])
+    return None
+
+def set_cached_month_status(conn, host_uid, stream, month_key, active_days_list):
+    c = conn.cursor()
+    c.execute('''
+        INSERT OR REPLACE INTO month_status (host_uid, stream, month_key, active_days_json, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+    ''', (host_uid, stream, month_key, json.dumps(active_days_list), datetime.now().isoformat()))
+    conn.commit()
+
+def get_cached_day_files(conn, host_uid, stream, day_key):
+    c = conn.cursor()
+    c.execute('SELECT files_json FROM day_files WHERE host_uid=? AND stream=? AND day_key=?',
+              (host_uid, stream, day_key))
+    row = c.fetchone()
+    if row:
+        file_dicts = json.loads(row[0])
+        return [CachedVodFile(fd) for fd in file_dicts]
+    return None
+
+def set_cached_day_files(conn, host_uid, stream, day_key, files):
+    # Serialize files
+    file_dicts = []
+    for f in files:
+        file_dicts.append({
+            'file_name': f.file_name,
+            'size': f.size,
+            'start_time': f.start_time.isoformat(),
+            'data': f.data,
+            'triggers': f.triggers
+        })
+
+    c = conn.cursor()
+    c.execute('''
+        INSERT OR REPLACE INTO day_files (host_uid, stream, day_key, files_json, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+    ''', (host_uid, stream, day_key, json.dumps(file_dicts), datetime.now().isoformat()))
+    conn.commit()
+
 
 async def download_file_atomic(session, url, dest_path, retries=3, retry_delay=5.0):
     """
@@ -86,6 +171,7 @@ async def main():
 
     # Output args
     parser.add_argument("--out-dir", default="./reolink_backups", help="Output directory root")
+    parser.add_argument("--cache-file", help="Path to sqlite DB for caching results to speed up repeated runs.")
 
     # Action flags
     parser.add_argument("--videos", action=argparse.BooleanOptionalAction, default=True, help="Download video/media files.")
@@ -102,6 +188,16 @@ async def main():
 
     # Initialize Host (allow library to auto-negotiate protocol, but set generous timeout)
     host = Host(args.ip, args.username, args.password, port=args.port, use_https=args.use_https, timeout=60)
+
+    # Initialize Cache DB
+    db_conn = None
+    if args.cache_file:
+        try:
+            db_conn = init_cache_db(args.cache_file)
+            print(f"Cache enabled using: {args.cache_file}")
+        except Exception as e:
+            print(f"Failed to initialize cache: {e}")
+            return
 
     try:
         print(f"Connecting to {args.ip}...")
@@ -136,30 +232,79 @@ async def main():
 
             active_days = set()
 
-            # Step 1: Get Calendar Status
-            for attempt in range(1, args.retries + 1):
-                try:
-                    statuses, _ = await host.request_vod_files(
-                        channel=args.channel,
-                        start=start_time,
-                        end=end_time,
-                        stream=stream,
-                        status_only=True,
-                    )
+            # Helper to generate months in range
+            def get_search_months(s, e):
+                # Start at the first day of the start month
+                curr = s.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                while curr <= e:
+                    yield curr
+                    # Move to next month
+                    days_in_month = calendar.monthrange(curr.year, curr.month)[1]
+                    curr += timedelta(days=days_in_month)
 
-                    if statuses:
-                        # VOD_search_status is iterable and yields datetime.date objects
-                        for status_obj in statuses:
-                            for day_date in status_obj:
-                                active_days.add(day_date)
-                    break
+            # Step 1: Get Calendar Status (Month by Month for Caching)
+            for month_dt in get_search_months(start_time, end_time):
+                month_key = month_dt.strftime("%Y-%m")
+                month_end_day = calendar.monthrange(month_dt.year, month_dt.month)[1]
+                month_end_dt = month_dt.replace(day=month_end_day, hour=23, minute=59, second=59)
 
-                except Exception as e:
-                    print(f"  [Attempt {attempt}/{args.retries}] Status scan failed: {e}")
-                    if attempt < args.retries:
-                        await asyncio.sleep(args.retry_delay)
-                    else:
-                        raise e  # Re-raise unrecoverable error
+                # Check cache validity
+                # "always-invalidated for the month that is now... extend that cache invalidation by 24 hours"
+                unsafe_threshold = now - timedelta(hours=24)
+                is_cacheable_month = month_end_dt < unsafe_threshold
+
+                days_found_in_month = None
+
+                if db_conn and is_cacheable_month:
+                    days_list = get_cached_month_status(db_conn, host.uid, stream, month_key)
+                    if days_list is not None:
+                        print(f"  [Cache] Hit for month status: {month_key}")
+                        days_found_in_month = []
+                        for d_str in days_list:
+                            days_found_in_month.append(date.fromisoformat(d_str))
+
+                if days_found_in_month is None:
+                    # Cache miss or unsafe
+                    req_start = month_dt
+                    req_end = month_end_dt
+
+                    for attempt in range(1, args.retries + 1):
+                        try:
+                            statuses, _ = await host.request_vod_files(
+                                channel=args.channel,
+                                start=req_start,
+                                end=req_end,
+                                stream=stream,
+                                status_only=True,
+                            )
+
+                            days_found_in_month = []
+                            if statuses:
+                                # VOD_search_status is iterable and yields datetime.date objects
+                                for status_obj in statuses:
+                                    for day_date in status_obj:
+                                        days_found_in_month.append(day_date)
+
+                            if db_conn and is_cacheable_month:
+                                d_strs = [d.isoformat() for d in days_found_in_month]
+                                set_cached_month_status(db_conn, host.uid, stream, month_key, d_strs)
+
+                            break # Success
+                        except Exception as e:
+                            print(f"  [Attempt {attempt}/{args.retries}] Status scan failed for {month_key}: {e}")
+                            if attempt < args.retries:
+                                await asyncio.sleep(args.retry_delay)
+                            else:
+                                raise e  # Re-raise unrecoverable error
+
+                # Filter days to actual request range and add to active_days
+                if days_found_in_month:
+                    for day_date in days_found_in_month:
+                        d_start = datetime.combine(day_date, datetime.min.time())
+                        d_end = datetime.combine(day_date, datetime.max.time())
+
+                        if d_end >= start_time and d_start <= end_time:
+                            active_days.add(day_date)
 
             if not active_days:
                 print(f"  -> No recordings found in {stream} stream.")
@@ -182,34 +327,66 @@ async def main():
                 if req_start > req_end:
                     continue
 
-                print(f"  Retrieving files for range: {req_start} -> {req_end} ({stream})")
+                # Cache check for Day Files
+                is_cacheable_day = (now.date() - day_date).days >= 2
+                day_key = day_date.isoformat()
 
-                for attempt in range(1, args.retries + 1):
-                    try:
-                        _, files = await host.request_vod_files(
-                            channel=args.channel,
-                            start=req_start,
-                            end=req_end,
-                            stream=stream,
-                        )
+                files = None
 
-                        if files:
-                            print(f"    -> Found {len(files)} files.")
-                            # Tag file object with stream name for later folder creation
-                            for f in files:
-                                f.stream_name = stream
-                            all_vod_files.extend(files)
-                        else:
-                            print(f"    -> No files returned.")
+                if db_conn and is_cacheable_day:
+                    cached_files = get_cached_day_files(db_conn, host.uid, stream, day_key)
+                    if cached_files is not None:
+                        print(f"  [Cache] Hit for files: {day_key} ({stream})")
+                        files = cached_files
 
-                        break # Success for this day
+                if files is None:
+                    print(f"  Retrieving files for range: {day_start} -> {day_end} ({stream})")
+                    for attempt in range(1, args.retries + 1):
+                        try:
+                            # Request the FULL day to populate cache correctly
+                            _, files = await host.request_vod_files(
+                                channel=args.channel,
+                                start=day_start,
+                                end=day_end,
+                                stream=stream,
+                            )
 
-                    except Exception as e:
-                        print(f"    [Attempt {attempt}/{args.retries}] Failed to list files: {e}")
-                        if attempt < args.retries:
-                            await asyncio.sleep(args.retry_delay)
-                        else:
-                            raise e  # Re-raise unrecoverable error
+                            if files is None:
+                                files = []
+
+                            if db_conn and is_cacheable_day:
+                                set_cached_day_files(db_conn, host.uid, stream, day_key, files)
+
+                            if files:
+                                print(f"    -> Found {len(files)} files.")
+                            else:
+                                print(f"    -> No files returned.")
+
+                            break
+                        except Exception as e:
+                            print(f"    [Attempt {attempt}/{args.retries}] Failed to list files: {e}")
+                            if attempt < args.retries:
+                                await asyncio.sleep(args.retry_delay)
+                            else:
+                                raise e  # Re-raise unrecoverable error
+
+                # Filter files and add to all_vod_files
+                filtered_files = []
+                if files:
+                    for f in files:
+                        f.stream_name = stream
+
+                        check_time = f.start_time
+                        # Ensure we compare like with like. req_start/end are likely naive (local time).
+                        if check_time.tzinfo is not None and req_start.tzinfo is None:
+                             check_time = check_time.replace(tzinfo=None)
+
+                        if check_time >= req_start and check_time <= req_end:
+                            filtered_files.append(f)
+
+                if filtered_files:
+                     all_vod_files.extend(filtered_files)
+
 
         if not all_vod_files:
             print("\nNo files found in any stream.")
