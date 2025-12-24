@@ -31,3 +31,6 @@ py-modules = ["reolink_aio_archiver"]
 [project.urls]
 "Homepage" = "https://github.com/nh2/reolink-aio-archiver"
 "Bug Tracker" = "https://github.com/nh2/reolink-aio-archiver/issues"
+
+[tool.basedpyright]
+typeCheckingMode = "standard"

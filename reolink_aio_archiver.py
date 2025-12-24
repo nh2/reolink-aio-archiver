@@ -1,3 +1,6 @@
+#! /usr/bin/env python3
+
+from typing import Any, List, Set, Generator, Dict, Optional, Tuple, Iterable, cast
 import asyncio
 import json
 import argparse
@@ -7,16 +10,18 @@ import calendar
 import getpass
 import sys
 from pathlib import Path
+from dataclasses import dataclass
 from datetime import datetime, timedelta, date
 from reolink_aio.api import Host
 from reolink_aio.enums import VodRequestType
+from reolink_aio.typings import VOD_file
 
 # Workaround for "Fix VOD_file.size returning string when types say it's int",
 # see https://github.com/starkillerOG/reolink_aio/pull/149
 def vod_size_to_int(x: str) -> int:
     return int(x)
 
-def parse_datetime(dt_str):
+def parse_datetime(dt_str: str) -> datetime:
     """
     Parses a date string using ISO format (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS).
     """
@@ -25,17 +30,48 @@ def parse_datetime(dt_str):
     except ValueError:
         raise argparse.ArgumentTypeError(f"Invalid date format: {dt_str}. Use ISO format (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS).")
 
-class CachedVodFile:
-    def __init__(self, data_dict):
-        self.file_name = data_dict['file_name']
-        self.size = data_dict['size']
-        self.start_time = datetime.fromisoformat(data_dict['start_time'])
-        self.data = data_dict['data']
-        self.triggers = data_dict['triggers']
-        # stream_name is assigned during processing
-        self.stream_name = None
+@dataclass
+class ProcessedFile:
+    file_name: str
+    size: str
+    start_time: datetime
+    data: Any
+    triggers: Any
+    stream_name: str
 
-def init_cache_db(db_path):
+    @classmethod
+    def from_vod_file(cls, vod_file: VOD_file, stream_name: str) -> 'ProcessedFile':
+        return cls(
+            file_name=vod_file.file_name,
+            size=str(vod_file.size),
+            start_time=vod_file.start_time,
+            data=vod_file.data,
+            triggers=vod_file.triggers,
+            stream_name=stream_name
+        )
+
+    @classmethod
+    def from_dict(cls, data_dict: Dict[str, Any], stream_name: str) -> 'ProcessedFile':
+        return cls(
+            file_name=cast(str, data_dict['file_name']),
+            size=cast(str, data_dict['size']),
+            start_time=datetime.fromisoformat(cast(str, data_dict['start_time'])),
+            data=data_dict['data'],
+            triggers=data_dict['triggers'],
+            stream_name=stream_name
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'file_name': self.file_name,
+            'size': self.size,
+            'start_time': self.start_time.isoformat(),
+            'data': self.data,
+            'triggers': self.triggers
+        }
+
+
+def init_cache_db(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     c = conn.cursor()
     c.execute('''
@@ -61,16 +97,27 @@ def init_cache_db(db_path):
     conn.commit()
     return conn
 
-def get_cached_month_status(conn, host_uid, stream, month_key):
+def get_cached_month_status(
+    conn: sqlite3.Connection,
+    host_uid: str,
+    stream: str,
+    month_key: str,
+) -> Optional[List[date]]:
     c = conn.cursor()
     c.execute('SELECT active_days_json FROM month_status WHERE host_uid=? AND stream=? AND month_key=?',
               (host_uid, stream, month_key))
     row = c.fetchone()
     if row:
-        return json.loads(row[0])
+        return [date.fromisoformat(d) for d in json.loads(row[0])]
     return None
 
-def set_cached_month_status(conn, host_uid, stream, month_key, active_days_list):
+def set_cached_month_status(
+    conn: sqlite3.Connection,
+    host_uid: str,
+    stream: str,
+    month_key: str,
+    active_days_list: List[str],
+) -> None:
     c = conn.cursor()
     c.execute('''
         INSERT OR REPLACE INTO month_status (host_uid, stream, month_key, active_days_json, updated_at)
@@ -78,27 +125,30 @@ def set_cached_month_status(conn, host_uid, stream, month_key, active_days_list)
     ''', (host_uid, stream, month_key, json.dumps(active_days_list), datetime.now().isoformat()))
     conn.commit()
 
-def get_cached_day_files(conn, host_uid, stream, day_key):
+def get_cached_day_files(
+    conn: sqlite3.Connection,
+    host_uid: str,
+    stream: str,
+    day_key: str,
+) -> Optional[List[ProcessedFile]]:
     c = conn.cursor()
     c.execute('SELECT files_json FROM day_files WHERE host_uid=? AND stream=? AND day_key=?',
               (host_uid, stream, day_key))
     row = c.fetchone()
     if row:
         file_dicts = json.loads(row[0])
-        return [CachedVodFile(fd) for fd in file_dicts]
+        return [ProcessedFile.from_dict(data_dict=fd, stream_name=stream) for fd in file_dicts]
     return None
 
-def set_cached_day_files(conn, host_uid, stream, day_key, files):
+def set_cached_day_files(
+    conn: sqlite3.Connection,
+    host_uid: str,
+    stream: str,
+    day_key: str,
+    files: List[ProcessedFile],
+) -> None:
     # Serialize files
-    file_dicts = []
-    for f in files:
-        file_dicts.append({
-            'file_name': f.file_name,
-            'size': f.size,
-            'start_time': f.start_time.isoformat(),
-            'data': f.data,
-            'triggers': f.triggers
-        })
+    file_dicts = [f.to_dict() for f in files]
 
     c = conn.cursor()
     c.execute('''
@@ -108,7 +158,13 @@ def set_cached_day_files(conn, host_uid, stream, day_key, files):
     conn.commit()
 
 
-async def download_file_atomic(session, url, dest_path, retries=3, retry_delay=5.0):
+async def download_file_atomic(
+    session: aiohttp.ClientSession,
+    url: str,
+    dest_path: Path,
+    retries: int = 3,
+    retry_delay: float = 5.0,
+) -> bool:
     """
     Downloads a file to a temporary .part file, then renames it to the final
     destination only upon successful completion. Includes retry logic.
@@ -118,7 +174,8 @@ async def download_file_atomic(session, url, dest_path, retries=3, retry_delay=5
     for attempt in range(1, retries + 1):
         try:
             # Disable SSL verification for local IP camera downloads
-            async with session.get(url, timeout=900, ssl=False) as response:
+            timeout = aiohttp.ClientTimeout(total=900)
+            async with session.get(url, timeout=timeout, ssl=False) as response:
                 if response.status == 200:
                     with temp_path.open('wb') as f:
                         while True:
@@ -189,7 +246,7 @@ async def main():
 
     args = parser.parse_args()
 
-    password = None
+    password: Optional[str] = None
     if args.password:
         password = args.password
     elif args.password_file:
@@ -203,6 +260,10 @@ async def main():
     elif args.ask_password:
         password = getpass.getpass("Camera password: ")
 
+    if password is None:
+         print("Error: Password not provided", file=sys.stderr)
+         sys.exit(1)
+
     base_dir = Path(args.out_dir)
     base_dir.mkdir(parents=True, exist_ok=True)
 
@@ -210,7 +271,7 @@ async def main():
     host = Host(args.ip, args.username, password, port=args.port, use_https=args.use_https, timeout=60)
 
     # Initialize Cache DB
-    db_conn = None
+    db_conn: Optional[sqlite3.Connection] = None
     if args.cache_file:
         try:
             db_conn = init_cache_db(args.cache_file)
@@ -227,8 +288,8 @@ async def main():
         # Determine Search Window
         now = datetime.now()
         if args.start_time:
-            start_time = args.start_time
-            end_time = args.end_time if args.end_time else now
+            start_time: datetime = args.start_time
+            end_time: datetime = args.end_time if args.end_time else now
         else:
             # Default to --days logic (Full days logic)
             # This prevents the camera from filtering out files that overlap day boundaries.
@@ -238,7 +299,7 @@ async def main():
 
         print(f"Search Window: {start_time} -> {end_time}")
 
-        all_vod_files = []
+        all_vod_files: List[ProcessedFile] = []
 
         # ---------------------------------------------------------------------
         # Strategy:
@@ -250,10 +311,10 @@ async def main():
         for stream in args.stream:
             print(f"Scanning {stream} stream for recording days ({start_time} -> {end_time})...")
 
-            active_days = set()
+            active_days: Set[date] = set()
 
             # Helper to generate months in range
-            def get_search_months(s, e):
+            def get_search_months(s: datetime, e: datetime) -> Generator[datetime, None, None]:
                 # Start at the first day of the start month
                 curr = s.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
                 while curr <= e:
@@ -273,15 +334,13 @@ async def main():
                 unsafe_threshold = now - timedelta(hours=24)
                 is_cacheable_month = month_end_dt < unsafe_threshold
 
-                days_found_in_month = None
+                days_found_in_month: Optional[List[date]] = None
 
                 if db_conn and is_cacheable_month:
                     days_list = get_cached_month_status(db_conn, host.uid, stream, month_key)
                     if days_list is not None:
                         print(f"  [Cache] Hit for month status: {month_key}")
-                        days_found_in_month = []
-                        for d_str in days_list:
-                            days_found_in_month.append(date.fromisoformat(d_str))
+                        days_found_in_month = days_list
 
                 if days_found_in_month is None:
                     # Cache miss or unsafe
@@ -351,7 +410,7 @@ async def main():
                 is_cacheable_day = (now.date() - day_date).days >= 2
                 day_key = day_date.isoformat()
 
-                files = None
+                files: Optional[List[ProcessedFile]] = None
 
                 if db_conn and is_cacheable_day:
                     cached_files = get_cached_day_files(db_conn, host.uid, stream, day_key)
@@ -364,14 +423,16 @@ async def main():
                     for attempt in range(1, args.retries + 1):
                         try:
                             # Request the FULL day to populate cache correctly
-                            _, files = await host.request_vod_files(
+                            _, new_files = await host.request_vod_files(
                                 channel=args.channel,
                                 start=day_start,
                                 end=day_end,
                                 stream=stream,
                             )
 
-                            if files is None:
+                            if new_files:
+                                files = [ProcessedFile.from_vod_file(vod_file=f, stream_name=stream) for f in new_files]
+                            else:
                                 files = []
 
                             if db_conn and is_cacheable_day:
@@ -391,11 +452,9 @@ async def main():
                                 raise e  # Re-raise unrecoverable error
 
                 # Filter files and add to all_vod_files
-                filtered_files = []
+                filtered_files: List[ProcessedFile] = []
                 if files:
                     for f in files:
-                        f.stream_name = stream
-
                         check_time = f.start_time
                         # Ensure we compare like with like. req_start/end are likely naive (local time).
                         if check_time.tzinfo is not None and req_start.tzinfo is None:
@@ -413,7 +472,6 @@ async def main():
             return
 
         # Sort files by start_time (newest first)
-        # VOD_file has a 'start_time' (datetime) attribute per typings.py
         all_vod_files.sort(key=lambda x: x.start_time, reverse=True)
 
         # Apply Newest-N Limit
@@ -422,7 +480,7 @@ async def main():
             all_vod_files = all_vod_files[:args.newest_n]
 
         # --- Filter existing files and calculate total size ---
-        files_to_download = []
+        files_to_download: List[ProcessedFile] = []
         skipped_count = 0
         total_files_in_scope = len(all_vod_files)
 
