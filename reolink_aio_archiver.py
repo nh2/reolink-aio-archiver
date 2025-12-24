@@ -10,7 +10,6 @@ from pathlib import Path
 from datetime import datetime, timedelta, date
 from reolink_aio.api import Host
 from reolink_aio.enums import VodRequestType
-from reolink_aio.exceptions import ApiError
 
 # Workaround for "Fix VOD_file.size returning string when types say it's int",
 # see https://github.com/starkillerOG/reolink_aio/pull/149
@@ -549,5 +548,8 @@ async def main():
         await host.logout()
         print("\nDone.")
 
-if __name__ == "__main__":
+def main_entry():
     asyncio.run(main())
+
+if __name__ == "__main__":
+    main_entry()

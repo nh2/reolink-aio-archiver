@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reolink-aio-archiver"
+version = "0.1.0"
+description = "Download Reolink SD card video recordings and metadata."
+readme = "README.md"
+authors = [
+    { name = "Niklas Hambüchen", email = "mail@nh2.me" }
+]
+license = { text = "MIT" }
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+requires-python = ">=3.9"
+dependencies = [
+    "aiohttp",
+    "reolink-aio",
+]
+
+[project.scripts]
+reolink-aio-archiver = "reolink_aio_archiver:main_entry"
+
+[tool.setuptools]
+py-modules = ["reolink_aio_archiver"]
+
+[project.urls]
+"Homepage" = "https://github.com/nh2/reolink-aio-archiver"
+"Bug Tracker" = "https://github.com/nh2/reolink-aio-archiver/issues"
