@@ -4,6 +4,8 @@ import argparse
 import aiohttp
 import sqlite3
 import calendar
+import getpass
+import sys
 from pathlib import Path
 from datetime import datetime, timedelta, date
 from reolink_aio.api import Host
@@ -153,7 +155,12 @@ async def main():
     # Connection args
     parser.add_argument("--ip", required=True, help="Camera IP address")
     parser.add_argument("--username", default="admin", help="Camera username")
-    parser.add_argument("--password", required=True, help="Camera password")
+
+    password_group = parser.add_mutually_exclusive_group(required=True)
+    password_group.add_argument("--password", help="Camera password. WARNING: Not recommended as it makes the password appear in the local computer's process list.")
+    password_group.add_argument("--password-file", help="Read camera password from a file.")
+    password_group.add_argument("--ask-password", action="store_true", help="Prompt for camera password from stdin.")
+
     parser.add_argument("--port", type=int, default=None, help="Camera HTTP/HTTPS port")
     parser.add_argument("--use-https", action="store_true", help="Enforce use of HTTPs. Without this, the reolink-aio library will try to auto-discover some ports, thus not working if e.g. only the specific ports 443 for the main interface and port 9000 for the baichuan API are port-forwarded")
     parser.add_argument("--channel", type=int, default=0, help="Channel (0 for standalone, 1+ for NVR)")
@@ -183,11 +190,25 @@ async def main():
 
     args = parser.parse_args()
 
+    password = None
+    if args.password:
+        password = args.password
+    elif args.password_file:
+        try:
+            # We strip trailing newlines/carriage returns, but preserve other whitespace
+            # as the user might have passwords with leading/trailing spaces.
+            password = Path(args.password_file).read_text(encoding='utf-8').rstrip('\r\n')
+        except Exception as e:
+            print(f"Error reading password file: {e}", file=sys.stderr)
+            sys.exit(1)
+    elif args.ask_password:
+        password = getpass.getpass("Camera password: ")
+
     base_dir = Path(args.out_dir)
     base_dir.mkdir(parents=True, exist_ok=True)
 
     # Initialize Host (allow library to auto-negotiate protocol, but set generous timeout)
-    host = Host(args.ip, args.username, args.password, port=args.port, use_https=args.use_https, timeout=60)
+    host = Host(args.ip, args.username, password, port=args.port, use_https=args.use_https, timeout=60)
 
     # Initialize Cache DB
     db_conn = None
